@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import importlib
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 
@@ -31,6 +32,7 @@ from forgeff.potentials.eam.data import EAMData
 from forgeff.potentials.eam.adp_data import ADPData
 from forgeff.potentials.eam.numpy.adp_engine import NumpyADPEngine
 from forgeff.potentials.eam.numba.adp_engine import NumbaADPEngine
+from forgeff.optimizers import make_optimizer
 from forgeff.optimizers.randomizer import Randomizer
 from forgeff.parallel import DummyMPIComm
 from forgeff.train.setting import _convert_steps
@@ -274,6 +276,29 @@ def test_pair_engines_cache_neighbor_lists_for_repeated_calls(
     atoms.positions[1, 0] += 0.1
     atoms.get_potential_energy()
     assert call_count["value"] == 2
+
+
+@pytest.mark.parametrize("engine", ["custom", "numba"])
+def test_pair_engines_include_periodic_images_of_same_atom(engine) -> None:
+    primitive = Atoms("Cu", cell=[2.0, 2.0, 2.0], pbc=True)
+    repeated = primitive.repeat((2, 2, 2))
+    for atoms in (primitive, repeated):
+        if engine == "custom":
+            atoms.calc = CustomPairPotential(
+                expression="De * (exp(-2*a*(r-re)) - 2*exp(-a*(r-re)))",
+                De=1.0, a=1.0, re=1.0, cutoff=2.1,
+            )
+        else:
+            atoms.calc = NumbaPairPotential(form="morse", De=1.0, a=1.0, re=1.0, cutoff=2.1)
+
+    # Each atom has six neighbors at r = 2, with each bond shared by two atoms.
+    expected_energy = 3 * (np.exp(-2) - 2 * np.exp(-1))
+    expected_stress = (np.exp(-1) - np.exp(-2)) / 2
+    for atoms in (primitive, repeated):
+        assert atoms.get_potential_energy() == pytest.approx(len(atoms) * expected_energy)
+        np.testing.assert_allclose(atoms.get_potential_energies(), expected_energy)
+        np.testing.assert_allclose(atoms.get_forces(), 0.0, atol=1e-12)
+        np.testing.assert_allclose(atoms.get_stress(), [expected_stress] * 3 + [0.0] * 3)
 
 
 def test_parse_value_accepts_scientific_and_signed_floats() -> None:
@@ -568,3 +593,144 @@ def test_manual_block_freezing_works_in_python_mode_for_adp() -> None:
     np.testing.assert_allclose(data.dipole_values[0, 1], [3.0, 4.0])
     np.testing.assert_allclose(data.quadrupole_values[1, 1], [5.0, 6.0])
     assert data.number_of_parameters_optimized == 6
+
+
+@pytest.mark.parametrize(("form", "engine"), [("alloy", "numpy"), ("fs", "numba")])
+def test_lsq_linear_fit_recovers_weighted_training_targets(form, engine) -> None:
+    path = Path(__file__).resolve().parents[1] / "examples" / "toml" / "eam" / form / "initial.toml"
+    reference = read_potential(path)
+    fitted = read_potential(path)
+    labels = [str(label) for label in Atoms(numbers=reference.species).get_chemical_symbols()]
+    optimized = [f"pair.{labels[0]}{labels[0]}", f"embedding.{labels[0]}"]
+    reference.optimized = optimized
+    reference.parameters = reference.parameters + 0.1
+    original_density = fitted.rho_values.copy()
+
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    images = []
+    for distance in np.linspace(2.2, 5.2, 12):
+        atoms = Atoms(
+            numbers=[reference.species[0]] * 2,
+            positions=[[0, 0, 0], [distance, 0.4, 0.2]],
+            cell=[15, 15, 15],
+            pbc=True,
+        )
+        atoms.calc = make_calculator(reference, engine=engine)
+        atoms.get_potential_energy()
+        results = atoms.calc.results
+        atoms.calc = SinglePointCalculator(atoms, **results)
+        images.append(atoms)
+
+    settings = LossSetting(energy_weight=2, forces_weight=0.1, stress_weight=0.02)
+    loss = LossFunction(images, fitted, settings, engine=engine, comm=DummyMPIComm())
+    optimizer_class = make_optimizer("lsq_linear")
+    optimizer = optimizer_class(loss, optimized=optimized)
+    initial = fitted.parameters.copy()
+    initial_loss = loss(initial)
+    assert initial_loss > 1e-6
+    residuals = optimizer._residuals(initial)
+    assert residuals @ residuals == pytest.approx(initial_loss)
+
+    optimizer.optimize()
+    assert loss(fitted.parameters) < 1e-14
+    np.testing.assert_array_equal(fitted.rho_values, original_density)
+    optimizer = optimizer_class(loss, optimized=["rho_values"])
+    with pytest.raises(ValueError, match="fixed density"):
+        optimizer.optimize()
+
+
+@pytest.mark.parametrize(("form", "engine"), [("alloy", "numpy"), ("fs", "numba")])
+def test_eam_reuses_directed_neighbors_across_parameter_updates(monkeypatch, form, engine) -> None:
+    path = Path(__file__).resolve().parents[1] / "examples" / "toml" / "eam" / form / "initial.toml"
+    data = read_potential(path)
+    atoms = Atoms(numbers=[data.species[0]], cell=[3, 10, 10], pbc=True)
+    calculator = make_calculator(data, engine=engine)
+    builds = []
+    neighbor_list = neighbor_cache_module.neighbor_list
+
+    def track_neighbors(*args):
+        neighbors = neighbor_list(*args)
+        builds.append(neighbors[2])
+        return neighbors
+
+    monkeypatch.setattr(neighbor_cache_module, "neighbor_list", track_neighbors)
+    result = calculator.engine.calculate(atoms)
+    assert len(builds) == 1
+    assert {tuple(shift) for shift in builds[0]} >= {(-1, 0, 0), (1, 0, 0)}
+
+    data.parameters = data.parameters + 0.1
+    calculator.update_parameters(data)
+    updated = calculator.engine.calculate(atoms)
+    assert len(builds) == 1
+    assert updated["energy"] != pytest.approx(result["energy"])
+
+    positions = atoms.positions.copy()
+    atoms.positions[0, 0] += 0.1
+    calculator.engine.calculate(atoms)
+    atoms.positions[:] = positions
+    atoms.cell[0, 0] += 0.1
+    calculator.engine.calculate(atoms)
+    atoms.pbc[0] = False
+    calculator.engine.calculate(atoms)
+    data.r_grid = 1.01 * data.r_grid
+    calculator.update_parameters(data)
+    calculator.engine.calculate(atoms)
+    assert len(builds) == 5
+
+
+@pytest.mark.parametrize("engine", ["numpy", "numba"])
+def test_eam_shares_splines_and_refreshes_in_place_edits(engine) -> None:
+    path = Path(__file__).resolve().parents[1] / "examples/toml/eam/alloy/initial.toml"
+    data = read_potential(path)
+    first, second = [make_calculator(data, engine=engine) for _ in range(2)]
+    original_pair = first.engine._phi_coeffs
+    original_density = first.engine._dens_coeffs
+    assert second.engine._phi_coeffs is original_pair
+
+    data.phi_values[0, 0, 0] += 0.1
+    first.update_parameters(data)
+    second.update_parameters(data)
+    assert first.engine._phi_coeffs is second.engine._phi_coeffs
+    assert first.engine._phi_coeffs is not original_pair
+    assert not np.array_equal(first.engine._phi_coeffs, original_pair)
+    assert first.engine._dens_coeffs is original_density
+
+    data.r_grid[-1] += 0.1
+    first.update_parameters(data)
+    assert first.engine._dens_coeffs is not original_density
+
+
+@pytest.mark.parametrize("form", ["alloy", "fs"])
+@pytest.mark.parametrize("engine", ["numpy", "numba"])
+def test_eam_isolated_atom_keeps_zero_density_embedding(form, engine) -> None:
+    path = Path(__file__).resolve().parents[1] / "examples" / "toml" / "eam" / form / "initial.toml"
+    data = read_potential(path)
+    assert data.rho_grid[0] == 0.0
+    data.emb_values[0, 0] = 0.25
+    atoms = Atoms(numbers=[data.species[0]], cell=[20, 20, 20], pbc=True)
+    atoms.calc = make_calculator(data, engine=engine)
+    assert atoms.get_potential_energy() == pytest.approx(0.25)
+    np.testing.assert_allclose(atoms.get_potential_energies(), [0.25])
+    np.testing.assert_allclose(atoms.get_forces(), 0.0)
+    np.testing.assert_allclose(atoms.get_stress(), 0.0)
+
+
+@pytest.mark.parametrize(
+    ("calculator", "options"),
+    [(CustomPairPotential, {}), (NumbaPairPotential, {"form": "morse"})],
+)
+def test_multispecies_pair_calculator_accepts_chemical_symbols(calculator, options) -> None:
+    atoms = Atoms("AlCu", positions=[[0, 0, 0], [2, 0, 0]])
+    atoms.calc = calculator(
+        species=["Al", "Cu"],
+        pair_terms=[
+            {"species": [13, 29], "prefix": "alcu", "parameter_names": ["De", "a", "re"], "form": "morse"},
+        ],
+        cutoff=5,
+        alcu_De=1,
+        alcu_a=1,
+        alcu_re=2,
+        **options,
+    )
+    assert atoms.get_potential_energy() == pytest.approx(-1)

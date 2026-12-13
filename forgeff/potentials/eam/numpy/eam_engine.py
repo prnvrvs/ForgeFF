@@ -10,10 +10,9 @@ from types import SimpleNamespace
 
 import numpy as np
 from ase import Atoms
-from ase.neighborlist import neighbor_list
 from ase.stress import full_3x3_to_voigt_6_stress, voigt_6_to_full_3x3_stress
-from scipy.interpolate import CubicSpline
 
+from forgeff.potentials.ase.neighbor_cache import NeighborCache
 from forgeff.potentials.eam.data import EAMData
 
 
@@ -91,8 +90,6 @@ def _calculate_eam_alloy(types, i_list, j_list, dist, rvec, emb_coeffs, dens_coe
     natoms = types.shape[0]
     total_density = np.zeros(natoms)
     site_energies = np.zeros(natoms)
-    if dist.size == 0:
-        return 0.0, 0.0, total_density, site_energies, np.zeros((natoms, 3)), np.zeros((natoms, 3, 3))
 
     ti = types[i_list]
     tj = types[j_list]
@@ -145,8 +142,6 @@ def _calculate_eam_fs(types, i_list, j_list, dist, rvec, emb_coeffs, dens_coeffs
     natoms = types.shape[0]
     total_density = np.zeros(natoms)
     site_energies = np.zeros(natoms)
-    if dist.size == 0:
-        return 0.0, 0.0, total_density, site_energies, np.zeros((natoms, 3)), np.zeros((natoms, 3, 3))
 
     ti = types[i_list]
     tj = types[j_list]
@@ -200,6 +195,7 @@ class NumpyEAMEngine:
     def __init__(self, eam_data: EAMData, mode: str = "run"):
         self.eam_data = eam_data
         self.mode = mode
+        self._neighbor_cache = NeighborCache(directed=True)
         self._build_splines()
 
     def _build_splines(self):
@@ -210,14 +206,12 @@ class NumpyEAMEngine:
         self.drho = float(self.rho[1] - self.rho[0])
         self.form = getattr(eam_data, "form", "alloy")
 
-        self._emb_coeffs = np.ascontiguousarray(CubicSpline(self.rho, eam_data.emb_values, axis=-1).c)
-        if self.form == "fs":
-            self._dens_coeffs = np.ascontiguousarray(CubicSpline(self.r, eam_data.rho_values, axis=-1).c)
-        else:
-            self._dens_coeffs = np.ascontiguousarray(
-                CubicSpline(self.r, eam_data.rho_values.diagonal(axis1=0, axis2=1).T, axis=-1).c
-            )
-        self._phi_coeffs = np.ascontiguousarray(CubicSpline(self.r, eam_data.phi_values, axis=-1).c)
+        density = eam_data.rho_values
+        if self.form != "fs":
+            density = density.diagonal(axis1=0, axis2=1).T
+        self._emb_coeffs = eam_data.spline_coefficients("embedding", self.rho, eam_data.emb_values)
+        self._dens_coeffs = eam_data.spline_coefficients("density", self.r, density)
+        self._phi_coeffs = eam_data.spline_coefficients("pair", self.r, eam_data.phi_values)
 
     def update(self, eam_data: EAMData):
         self.eam_data = eam_data
@@ -297,17 +291,15 @@ class NumpyEAMEngine:
 
     def calculate(self, atoms: Atoms) -> dict:
         types = self._species_index(atoms)
-        cutoff = float(self.r[-1])
-        i_list, j_list, shifts, dist = neighbor_list("ijSd", atoms, cutoff)
-        rvec = atoms.positions[j_list] + shifts @ atoms.cell.array - atoms.positions[i_list]
+        i_list, j_list, _, dist, rvec = self._neighbor_cache.get(atoms, float(self.r[-1]))
 
         if self.form == "fs":
             pair_energy, embedding_energy, total_density, site_energies, forces, stresses = _calculate_eam_fs(
                 types,
-                i_list.astype(np.int64),
-                j_list.astype(np.int64),
-                dist.astype(np.float64),
-                rvec.astype(np.float64),
+                i_list,
+                j_list,
+                dist,
+                rvec,
                 self._emb_coeffs,
                 self._dens_coeffs,
                 self._phi_coeffs,
@@ -319,10 +311,10 @@ class NumpyEAMEngine:
         else:
             pair_energy, embedding_energy, total_density, site_energies, forces, stresses = _calculate_eam_alloy(
                 types,
-                i_list.astype(np.int64),
-                j_list.astype(np.int64),
-                dist.astype(np.float64),
-                rvec.astype(np.float64),
+                i_list,
+                j_list,
+                dist,
+                rvec,
                 self._emb_coeffs,
                 self._dens_coeffs,
                 self._phi_coeffs,

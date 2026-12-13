@@ -2,11 +2,13 @@
 
 import logging
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
 from ase.data import chemical_symbols
+from scipy.interpolate import CubicSpline
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,22 @@ class EAMData:
     _species: npt.NDArray[np.int32] = field(default_factory=_default_factory_int)
     species_energy_offsets: dict[str, float] = field(default_factory=dict)
     optimized: list[str] = field(default_factory=lambda: ["phi_values", "rho_values", "emb_values"])
+
+    @cached_property
+    def _spline_cache(self) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        return {}
+
+    def spline_coefficients(self, term: str, grid: np.ndarray, values: np.ndarray) -> np.ndarray:
+        """Share spline coefficients across calculators using these EAM tables."""
+        cached = self._spline_cache.get(term)
+        if cached is not None:
+            cached_grid, cached_values, coefficients = cached
+            if np.array_equal(grid, cached_grid) and np.array_equal(values, cached_values):
+                return coefficients
+
+        coefficients = np.ascontiguousarray(CubicSpline(grid, values, axis=-1).c)
+        self._spline_cache[term] = (grid.copy(), values.copy(), coefficients)
+        return coefficients
 
     @property
     def species(self) -> npt.NDArray[np.int32]:

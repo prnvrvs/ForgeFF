@@ -1,6 +1,21 @@
 Release Notes
 =============
 
+v1.1.7
+------
+
+- Added TOML training steps for bounded EAM least squares. Use
+  ``lsq_linear`` to fit pair and embedding tables with fixed density, and
+  ``least_squares`` to refine density against weighted energies and forces.
+- NumPy and Numba EAM engines reuse directed neighbor lists across parameter
+  updates and share spline coefficients across configurations.
+- Custom and Numba pair calculators count periodic self-image interactions
+  once and accept chemical symbols in multispecies configurations. NumPy EAM evaluates the zero-density embedding energy for isolated
+  atoms, matching Numba.
+- The EAM examples use the default force loss weight of ``0.01``.
+
+See :doc:`cli/train` for the TOML options.
+
 v1.1.6
 ------
 

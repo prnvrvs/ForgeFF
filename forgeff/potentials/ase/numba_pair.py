@@ -404,7 +404,7 @@ class NumbaPairPotential(Calculator):
             if species is None:
                 raise ValueError("Multispecies pair potential requires an explicit species order.")
             self.species_numbers = np.array(
-                [atomic_numbers.get(str(item), int(item)) if not isinstance(item, int) else int(item) for item in species],
+                [atomic_numbers[item] if isinstance(item, str) and item in atomic_numbers else int(item) for item in species],
                 dtype=np.int32,
             )
             self._pair_index_map = np.full((119, 119), -1, dtype=np.int32)
@@ -437,11 +437,6 @@ class NumbaPairPotential(Calculator):
         natoms = len(self.atoms)
         i_list, j_list, _, dist, rvec = self._neighbor_cache.get(self.atoms, float(self.cutoff))
         if len(i_list):
-            unique = i_list < j_list
-            i_list = i_list[unique]
-            j_list = j_list[unique]
-            dist = dist[unique]
-            rvec = rvec[unique]
             if self.multispecies:
                 types = self.atoms.get_atomic_numbers().astype(np.int64)
                 energy, local, forces, virial = _calculate_pair_multispecies(

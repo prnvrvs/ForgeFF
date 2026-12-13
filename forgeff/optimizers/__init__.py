@@ -6,6 +6,8 @@ from forgeff.optimizers.anneal import SimulatedAnnealingOptimizer
 from forgeff.optimizers.ideal import NoInteractionOptimizer
 from forgeff.optimizers.randomizer import Randomizer
 from forgeff.optimizers.scipy import (
+    EAMLinearLeastSquaresOptimizer,
+    EAMNonlinearLeastSquaresOptimizer,
     ScipyDifferentialEvolutionOptimizer,
     ScipyDualAnnealingOptimizer,
     ScipyMinimizeOptimizer,
@@ -26,6 +28,8 @@ def make_optimizer(optimizer: str) -> type[ParallelOptimizerBase]:
         "anneal": SimulatedAnnealingOptimizer,
         "NI": NoInteractionOptimizer,
         "minimize": ScipyMinimizeOptimizer,
+        "lsq_linear": EAMLinearLeastSquaresOptimizer,
+        "least_squares": EAMNonlinearLeastSquaresOptimizer,
         "DA": ScipyDualAnnealingOptimizer,
         "DE": ScipyDifferentialEvolutionOptimizer,
         "randomize": Randomizer,

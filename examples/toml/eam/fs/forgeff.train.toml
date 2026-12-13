@@ -12,7 +12,7 @@ final = "final.npy"
 
 [loss]
 energy_weight = 1.0
-forces_weight = 0.1
+forces_weight = 0.01
 stress_weight = 0.0
 
 [[steps]]

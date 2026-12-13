@@ -1,4 +1,4 @@
-"""Reusable neighbor-list cache for ASE-backed pair calculators."""
+"""Reusable neighbor-list cache for ASE-backed calculators."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from ase.neighborlist import neighbor_list
 class NeighborCache:
     """Cache the structural neighbor data for a fixed Atoms configuration."""
 
+    directed: bool = False
     numbers: np.ndarray | None = None
     positions: np.ndarray | None = None
     cell: np.ndarray | None = None
@@ -38,9 +39,15 @@ class NeighborCache:
         return np.array_equal(self.pbc, atoms.pbc)
 
     def get(self, atoms: Atoms, cutoff: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Return cached neighbor arrays, rebuilding them if the structure changed."""
+        """Return the cached neighbor arrays, rebuilding when the structure changes."""
         if not self._matches(atoms, cutoff):
             i_list, j_list, shifts, dist = neighbor_list("ijSd", atoms, cutoff)
+            if not self.directed:
+                # For equal atom indices, keep the shift whose first nonzero component is positive.
+                sx, sy, sz = shifts.T
+                positive_shift = (sx > 0) | ((sx == 0) & (sy > 0)) | ((sx == 0) & (sy == 0) & (sz > 0))
+                unique = (i_list < j_list) | ((i_list == j_list) & positive_shift)
+                i_list, j_list, shifts, dist = i_list[unique], j_list[unique], shifts[unique], dist[unique]
             vectors = atoms.positions[j_list] + shifts @ atoms.cell.array - atoms.positions[i_list]
             self.numbers = np.asarray(atoms.numbers, dtype=np.int64).copy()
             self.positions = np.asarray(atoms.positions, dtype=float).copy()

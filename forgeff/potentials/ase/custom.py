@@ -96,7 +96,10 @@ class CustomPairPotential(Calculator):
         if species is None:
             raise ValueError("Multispecies pair potential requires an explicit species order.")
         self.multispecies = True
-        self.species_numbers = np.array([atomic_numbers.get(str(item), int(item)) if not isinstance(item, int) else int(item) for item in species], dtype=np.int32)
+        self.species_numbers = np.array(
+            [atomic_numbers[item] if isinstance(item, str) and item in atomic_numbers else int(item) for item in species],
+            dtype=np.int32,
+        )
         self._species_index = {int(num): idx for idx, num in enumerate(self.species_numbers)}
         self._pair_entries: list[dict[str, Any]] = []
         self._pair_index: dict[tuple[int, int], int] = {}
@@ -143,11 +146,6 @@ class CustomPairPotential(Calculator):
         numbers = self.atoms.get_atomic_numbers().astype(np.int32)
         i_list, j_list, _, dist, vec = self._neighbor_cache.get(self.atoms, float(self.cutoff))
         if len(i_list):
-            unique = i_list < j_list
-            i_list = i_list[unique]
-            j_list = j_list[unique]
-            dist = dist[unique]
-            vec = vec[unique]
             for idx in range(len(i_list)):
                 r = float(dist[idx])
                 if r <= 0.0:
@@ -223,11 +221,6 @@ class CustomPairPotential(Calculator):
 
         i_list, j_list, _, dist, vec = self._neighbor_cache.get(self.atoms, float(self.cutoff))
         if len(i_list):
-            unique = i_list < j_list
-            i_list = i_list[unique]
-            j_list = j_list[unique]
-            dist = dist[unique]
-            vec = vec[unique]
             args = (np.asarray(dist, dtype=float), *self._parameter_values)
             pair_energy = np.asarray(self._compiled.energy(*args), dtype=float)
             d_v_dr = np.asarray(self._compiled.derivative(*args), dtype=float)
