@@ -1,6 +1,22 @@
 Release Notes
 =============
 
+v1.1.8
+------
+
+- Added bounded, reduced-basis EAM pair fitting through TOML. The solver
+  accumulates energy and force contributions one configuration at a time
+  and supports multiple pair tables in one fit.
+- Added joint reduced-basis fitting for EAM density, pair, and embedding
+  tables. TOML accepts uniform knot counts or explicit knot positions.
+- Added configurable embedding powers such as 0.5, 2, and 4 for linear
+  embedding fits and nonlinear fits with adjustable density. The fitted
+  functions are exported on the standard EAM grids.
+- Expanded the training guide with solver selection, runnable TOML examples,
+  and the distinction between adjustable correction knots and output grids.
+
+See :doc:`cli/train` for configuration examples.
+
 v1.1.7
 ------
 

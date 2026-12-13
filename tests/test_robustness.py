@@ -734,3 +734,80 @@ def test_multispecies_pair_calculator_accepts_chemical_symbols(calculator, optio
         **options,
     )
     assert atoms.get_potential_energy() == pytest.approx(-1)
+
+
+@pytest.mark.parametrize("knots", ["4", "[2.0, 2.8, 4.1, 7.0]"])
+def test_eam_reduced_pair_fit_from_toml(tmp_path, monkeypatch, knots) -> None:
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from ase.io import write
+    from forgeff.train.trainer import train_from_setting
+
+    source = Path(__file__).resolve().parents[1] / "examples/toml/eam/fs/initial.toml"
+    initial = read_potential(source)
+    reference = read_potential(source)
+    reference.phi_values[0, 1] += np.linspace(0.3, 0, len(reference.r_grid))
+    reference.phi_values[1, 0] = reference.phi_values[0, 1]
+    images = []
+    for distance in np.linspace(2.2, 6.8, 8):
+        atoms = Atoms("AlCu", positions=[[0, 0, 0], [distance, 0.1, 0.2]])
+        calculator = make_calculator(reference, engine="numba")
+        atoms.calc = calculator
+        atoms.calc = SinglePointCalculator(
+            atoms, energy=atoms.get_potential_energy(), forces=atoms.get_forces()
+        )
+        images.append(atoms)
+    write(tmp_path / "train.extxyz", images)
+    write_potential(str(tmp_path / "initial.npy"), initial)
+    config = tmp_path / "forgeff.train.toml"
+    config.write_text(
+        """[common]
+engine = "numba"
+species = ["Al", "Cu"]
+[configurations]
+training = ["train.extxyz"]
+[potentials]
+initial = "initial.npy"
+final = "final.npy"
+[loss]
+stress_weight = 0.0
+[[steps]]
+method = "lsq_linear"
+optimized = ["pair.AlCu"]
+[steps.kwargs]
+radial_basis_knots = KNOTS
+""".replace("KNOTS", knots)
+    )
+    monkeypatch.chdir(tmp_path)
+    loss = train_from_setting(str(config), DummyMPIComm())
+    fitted = read_potential(tmp_path / "final.npy")
+    np.testing.assert_allclose(fitted.phi_values, reference.phi_values, atol=1e-10)
+    np.testing.assert_array_equal(fitted.rho_values, initial.rho_values)
+    np.testing.assert_array_equal(fitted.emb_values, initial.emb_values)
+    assert fitted.phi_values[0, 1, -1] == initial.phi_values[0, 1, -1]
+    assert loss.calc_loss_function() < 1e-16
+
+
+def test_eam_embedding_power_fit_preserves_radial_tables() -> None:
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    path = Path(__file__).resolve().parents[1] / "examples/toml/eam/fs_unary/initial.toml"
+    initial, reference = read_potential(path), read_potential(path)
+    grid = reference.rho_grid
+    reference.emb_values[0] = -2 * np.sqrt(grid) + 0.02 * grid**2 - 1e-6 * grid**4
+    atoms_list = []
+    for spacing in np.linspace(2.2, 5.2, 16):
+        atoms = Atoms(
+            numbers=[int(reference.species[0])],
+            cell=[spacing] * 3,
+            pbc=True,
+        )
+        atoms.calc = make_calculator(reference, engine="numba")
+        atoms.calc = SinglePointCalculator(atoms, energy=atoms.get_potential_energy(), forces=atoms.get_forces())
+        atoms_list.append(atoms)
+    loss = LossFunction(atoms_list, initial, LossSetting(stress_weight=0), engine="numba", comm=DummyMPIComm())
+    label = Atoms(numbers=reference.species).get_chemical_symbols()[0]
+    optimizer = make_optimizer("lsq_linear")(loss, optimized=[f"embedding.{label}"])
+    optimizer.optimize(embedding_powers=[0.5, 2.0, 4.0])
+    np.testing.assert_array_equal(initial.phi_values, reference.phi_values)
+    np.testing.assert_array_equal(initial.rho_values, reference.rho_values)
+    np.testing.assert_allclose(initial.emb_values, reference.emb_values, atol=1e-8)
